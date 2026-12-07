@@ -12,38 +12,10 @@ INSTALL_PATH="${BIN_DIR}/devbox"
 FISH_CONF="${HOME}/.config/fish/conf.d/devbox.fish"
 APP_CACHE_DIR="${XDG_CACHE_HOME:-${HOME}/.cache}/devbox"
 
-HOST_MOUNTS="
-	/etc/host.conf
-	/etc/machine-id
-	/media
-	/mnt
-	/run/libvirt
-	/run/media
-	/run/netconfig/
-	/run/systemd/journal
-	/run/systemd/resolve/
-	/run/systemd/seats
-	/run/systemd/sessions
-	/run/systemd/users
-	/run/udev
-	/var/lib/libvirt
-	/var/mnt"
-
-HOST_MOUNTS_RO="
-	/etc/localtime
-	/var/lib/systemd/coredump
-	/var/log/journal"
-
-HOST_WATCH="
-	/etc/hostname
-	/etc/hosts
-	/etc/localtime
-	/etc/resolv.conf"
-
 usage() {
 	printf 'usage: %s <create|enter|rm|install|uninstall> [command...]\n' "${0##*/}"
 	printf '  create     create the %s container (integrated Ubuntu 26.04, without your home directory)\n' "${NAME}"
-	printf '  enter      enter the container (GUI, audio, USB and SSH agent integrated)\n'
+	printf '  enter      enter the container (GUI, audio and USB integrated)\n'
 	printf '  rm         remove the container (everything inside it is lost)\n'
 	printf '  install    copy this script to %s and make it available as "devbox"\n' "${INSTALL_PATH}"
 	printf '  uninstall  remove the installed "devbox"\n'
@@ -55,125 +27,23 @@ container_exists() {
 	podman container exists "${NAME}" 2>/dev/null
 }
 
-_db_get_locked_mount_flags() {
-	src="$1"
-	prev=""
-	locked_flags=""
-
-	if ! command -v findmnt >/dev/null 2>&1; then
-		return 0
+prepare_xauthority() {
+	xauthority_file="${APP_CACHE_DIR}/xauthority"
+	mkdir -p "${APP_CACHE_DIR}"
+	if [ ! -e "${xauthority_file}" ]; then
+		: > "${xauthority_file}"
+		chmod 0600 "${xauthority_file}"
 	fi
 
-	if ! ls "${src}" >/dev/null 2>&1; then
-		return 0
-	fi
-
-	while true; do
-		flags="$(findmnt --noheadings --output OPTIONS --target "${src}" 2>/dev/null || :)"
-		if [ -n "${flags}" ]; then
-			break
+	host_xauthority="${XAUTHORITY:-${HOME_DIR}/.Xauthority}"
+	if [ -n "${DISPLAY:-}" ] && command -v xauth >/dev/null 2>&1; then
+		cookie="$(xauth -f "${host_xauthority}" nlist "${DISPLAY}" 2>/dev/null || :)"
+		if [ -n "${cookie}" ]; then
+			xauth -f "${host_xauthority}" extract - "${DISPLAY}" > "${xauthority_file}" 2>/dev/null || :
 		fi
-		prev="${src}"
-		src="$(dirname "${src}")"
-		[ "${src}" = "${prev}" ] && return 1
-	done
-
-	for flag in nodev noexec nosuid; do
-		if printf '%s' "${flags}" | grep -q "${flag}"; then
-			locked_flags="${locked_flags:+${locked_flags},}${flag}"
-		fi
-	done
-
-	printf '%s' "${locked_flags}"
-}
-
-_db_init_readlink() {
-	ls -l "${1}" | grep -Eo '\->.*' | cut -d' ' -f2- | sed 's|\.\./|/|g'
-}
-
-_db_mount_bind() {
-	source_dir="$1"
-	target_dir="$2"
-	mount_flags=""
-	if [ "$#" -gt 2 ]; then
-		mount_flags="$3"
+	elif [ -f "${host_xauthority}" ]; then
+		cp -f "${host_xauthority}" "${xauthority_file}" 2>/dev/null || :
 	fi
-
-	if [ -L "${source_dir}" ]; then
-		source_dir="$(_db_init_readlink "${source_dir}")"
-		if ! printf '%s' "${source_dir}" | grep -q "/run/host"; then
-			source_dir="/run/host${source_dir}"
-		fi
-	fi
-
-	if [ ! -d "${source_dir}" ] && [ ! -f "${source_dir}" ]; then
-		return 0
-	fi
-
-	if [ -e "${target_dir}" ] && findmnt "${target_dir}" >/dev/null 2>&1; then
-		umount "${target_dir}"
-	fi
-
-	if [ -L "${target_dir}" ]; then
-		rm -f "${target_dir}"
-	fi
-
-	if [ -d "${source_dir}" ]; then
-		if ! mkdir -p "${target_dir}"; then
-			printf "Warning: cannot create mount target directory: %s\n" "${target_dir}"
-			return 1
-		fi
-	elif [ -f "${source_dir}" ]; then
-		if [ ! -d "$(dirname "${target_dir}")" ]; then
-			mkdir -p "$(dirname "${target_dir}")"
-		fi
-		if ! touch "${target_dir}"; then
-			printf "Warning: cannot create mount target file: %s\n" "${target_dir}"
-			return 1
-		fi
-	fi
-
-	if [ "${mount_flags}" = "" ]; then
-		if ! mount --rbind "${source_dir}" "${target_dir}"; then
-			printf "Warning: failed to bind mount %s to %s\n" "${source_dir}" "${target_dir}"
-			return 1
-		fi
-		if ! mount --make-rslave "${target_dir}"; then
-			printf "Warning: failed to make rslave to %s\n" "${target_dir}"
-			return 1
-		fi
-	elif ! mount --rbind -o "${mount_flags}" "${source_dir}" "${target_dir}"; then
-		printf "Warning: failed to bind mount %s to %s using option %s\n" "${source_dir}" "${target_dir}" "${mount_flags}"
-		return 1
-	fi
-
-	return 0
-}
-
-_db_watch_host() {
-	while true; do
-		for file_watch in ${HOST_WATCH}; do
-			mount_source="$(findmnt -no SOURCE "${file_watch}")" || :
-			if [ -n "${mount_source}" ] && ! printf '%s' "${mount_source}" | grep -q "${container_id}"; then
-				file_watch_src="/run/host${file_watch}"
-				if ls -l "${file_watch_src}" 2>/dev/null >/dev/null; then
-					if [ -L "${file_watch_src}" ]; then
-						file_watch_src="$(_db_init_readlink "/run/host${file_watch}")"
-						if ! printf '%s' "${file_watch_src}" | grep -q "/run/host"; then
-							file_watch_src="/run/host${file_watch_src}"
-						fi
-					fi
-					if ! diff "${file_watch}" "${file_watch_src}" >/dev/null; then
-						umount "${file_watch}" && _db_mount_bind "${file_watch_src}" "${file_watch}"
-						if [ "${file_watch}" = "/etc/hostname" ]; then
-							hostname "$(cat /etc/hostname)"
-						fi
-					fi
-				fi
-			fi
-		done
-		sleep 15
-	done
 }
 
 _db_first_setup() {
@@ -184,21 +54,10 @@ _db_first_setup() {
 
 	export DEBIAN_FRONTEND=noninteractive
 
-	HOST_LOCALE=""
-	if [ -f /run/host/etc/locale.conf ]; then
-		HOST_LOCALE="$(grep -e '^LANG=' /run/host/etc/locale.conf | sed 's/LANG=//' | sed 's/"//g' | sed "s/'//g")"
-	elif [ -f /run/host/etc/default/locale ]; then
-		HOST_LOCALE="$(grep -e '^LANG=' /run/host/etc/default/locale | sed 's/LANG=//' | sed 's/"//g')"
-	fi
+	HOST_LOCALE="${LANG:-}"
 	if [ -z "${HOST_LOCALE}" ] || [ "${HOST_LOCALE}" = "C.UTF-8" ]; then
 		HOST_LOCALE="en_US.UTF-8"
 	fi
-
-	mkdir -p /etc/dpkg/dpkg.cfg.d
-	printf "" > /etc/dpkg/dpkg.cfg.d/00_distrobox
-	for net_mount in ${HOST_MOUNTS_RO} ${HOST_MOUNTS}; do
-		printf "path-exclude %s/*\n" "${net_mount}" >> /etc/dpkg/dpkg.cfg.d/00_distrobox
-	done
 
 	rm -f /etc/dpkg/dpkg.cfg.d/excludes
 	apt-get update
@@ -358,73 +217,27 @@ container_init() {
 	mount -t devpts devpts -o noexec,nosuid,newinstance,ptmxmode=0666,mode=0620,gid=tty /dev/pts/
 	mount --bind /dev/pts/ptmx /dev/ptmx
 
-	mount --make-rshared /
+	mkdir -p "/run/user/${container_user_uid}"
+	chown "${container_user_uid}:${container_user_gid}" "/run/user/${container_user_uid}"
+	chmod 0700 "/run/user/${container_user_uid}"
 
-	printf "devbox: Setting up read-only mounts...\n"
-	for host_mount_ro in ${HOST_MOUNTS_RO}; do
-		locked_flags="$(_db_get_locked_mount_flags "/run/host${host_mount_ro}")"
-		if ! _db_mount_bind "/run/host${host_mount_ro}" "${host_mount_ro}" "ro${locked_flags:+,${locked_flags}}"; then
-			if [ -f "/run/host${host_mount_ro}" ]; then
-				rm -f "${host_mount_ro}" && cp -f "/run/host${host_mount_ro}" "${host_mount_ro}"
+	host_runtime="/run/devbox-host-runtime"
+	if [ -d "${host_runtime}" ]; then
+		for host_socket in "${host_runtime}"/wayland-* "${host_runtime}"/pipewire-* "${host_runtime}"/pulse; do
+			[ -e "${host_socket}" ] || continue
+			target_socket="/run/user/${container_user_uid}/$(basename "${host_socket}")"
+			if [ -d "${host_socket}" ]; then
+				mkdir -p "${target_socket}"
+			else
+				touch "${target_socket}"
 			fi
-		fi
-	done
-
-	printf "devbox: Setting up read-write mounts...\n"
-	for host_mount in ${HOST_MOUNTS}; do
-		if ! _db_mount_bind "/run/host${host_mount}" "${host_mount}"; then
-			printf "Warning: Cannot bind mount %s to /run/host%s\n" "${host_mount}" "${host_mount}"
-		fi
-	done
-
-	printf "devbox: Setting up host's sockets integration...\n"
-	host_sockets="$(find /run/host/run \
-		-xdev \
-		-path /run/host/run/media -prune -o \
-		-path /run/host/run/timeshift -prune -o \
-		-name 'user' -prune -o \
-		-name 'bees' -prune -o \
-		-name 'nscd' -prune -o \
-		-name 'schroot' -prune -o \
-		-name 'system_bus_socket' -prune -o \
-		-name 'io.systemd.Multiplexer' -prune -o \
-		-name 'io.systemd.DropIn' -prune -o \
-		-name 'io.systemd.NameServiceSwitch' -prune -o \
-		-type s -print \
-		2>/dev/null || :)"
-
-	for host_socket in ${host_sockets}; do
-		container_socket="${host_socket#/run/host}"
-		if [ ! -S "${container_socket}" ] && [ ! -L "${container_socket}" ]; then
-			rm -f "${container_socket}"
-			mkdir -p "$(dirname "${container_socket}")"
-			if ! ln -s "${host_socket}" "${container_socket}"; then
-				printf "Warning: Cannot link socket %s to %s\n" "${host_socket}" "${container_socket}"
-			fi
-		fi
-	done
-
-	printf "devbox: Integrating host's themes, icons, fonts...\n"
-	if ! _db_mount_bind "/run/host/usr/share/themes" "/usr/local/share/themes"; then
-		printf "Warning: Cannot bind mount /run/host/usr/share/themes to /usr/local/share/themes\n"
-	fi
-	if ! _db_mount_bind "/run/host/usr/share/icons" "/usr/local/share/icons"; then
-		printf "Warning: Cannot bind mount /run/host/usr/share/icons to /usr/local/share/icons\n"
-	fi
-	if ! _db_mount_bind "/run/host/usr/share/fonts" "/usr/local/share/fonts"; then
-		printf "Warning: Cannot bind mount /run/host/usr/share/fonts to /usr/local/share/fonts\n"
+			mount --bind "${host_socket}" "${target_socket}" 2>/dev/null || :
+		done
+		umount "${host_runtime}" 2>/dev/null || umount -l "${host_runtime}" 2>/dev/null || :
 	fi
 
 	printf "container_setup_done\n"
 	set +x
-
-	container_id="${CONTAINER_ID:-}"
-	if [ -e /run/.containerenv ]; then
-		. /run/.containerenv
-		container_id="${id:-${container_id}}"
-	fi
-
-	_db_watch_host
 }
 
 create() {
@@ -469,52 +282,43 @@ create() {
 		userns_args=(--userns keep-id:size=65536)
 	fi
 
-	host_args=()
-	if podman info 2>/dev/null | grep -q runc; then
-		for rootdir in /*; do
-			if [ -L "${rootdir}" ]; then
-				continue
-			fi
-			if findmnt --notruncate --noheadings --list --output OPTIONS --target "${rootdir}" | tr ',' '\n' | grep -q "^ro$"; then
-				host_args+=(--volume "${rootdir}:/run/host${rootdir}:ro,rslave")
-			else
-				host_args+=(--volume "${rootdir}:/run/host${rootdir}:rslave")
-			fi
-		done
-	else
-		host_args=(--volume "/:/run/host/:rslave")
+	tz_args=()
+	tz_zone="$(sed -n '1p' /etc/timezone 2>/dev/null || :)"
+	if [ -z "${tz_zone}" ]; then
+		tz_zone="$(readlink -f /etc/localtime 2>/dev/null | sed -n 's|.*/zoneinfo/||p')"
+	fi
+	if [ -n "${tz_zone}" ]; then
+		tz_args+=(--env "TZ=${tz_zone}")
 	fi
 
-	selinux_args=()
-	if [ -e /sys/fs/selinux ]; then
-		selinux_args=(--volume /sys/fs/selinux)
+	locale_args=()
+	if [ -n "${LANG:-}" ]; then
+		locale_args+=(--env "LANG=${LANG}")
 	fi
 
-	shm_args=()
-	if [ -L /dev/shm ]; then
-		shm_args=(--volume "$(realpath /dev/shm):$(realpath /dev/shm)")
-	fi
-
-	rhel_args=()
-	for rhel_file in "/etc/pki/entitlement/:/run/secrets/etc-pki-entitlement:ro" "/etc/rhsm/:/run/secrets/rhsm:ro" "/etc/yum.repos.d/redhat.repo:/run/secrets/redhat.repo:ro"; do
-		if [ -e "${rhel_file%%:*}" ]; then
-			rhel_args+=(--volume "${rhel_file}")
+	theme_args=()
+	for share_dir in themes icons fonts; do
+		if [ -d "/usr/share/${share_dir}" ]; then
+			theme_args+=(--volume "/usr/share/${share_dir}:/usr/local/share/${share_dir}:ro")
 		fi
 	done
 
-	varhome_args=()
-	if [ "${HOME_DIR}" != "/var/home/${USER_NAME}" ] && [ -d "/var/home/${USER_NAME}" ]; then
-		varhome_args=(--volume "/var/home/${USER_NAME}:/var/home/${USER_NAME}:rslave")
+	terminfo_args=()
+	if [ -d /usr/share/terminfo ]; then
+		terminfo_args+=(--volume "/usr/share/terminfo:/usr/local/share/terminfo:ro")
+		terminfo_args+=(--env "TERMINFO_DIRS=/usr/local/share/terminfo:/usr/share/terminfo")
 	fi
 
-	net_args=()
-	for net_file in /etc/hosts /etc/resolv.conf; do
-		if [ -e "${net_file}" ]; then
-			net_args+=(--volume "${net_file}:${net_file}:ro")
-		fi
-	done
-	if [ -e /etc/hostname ]; then
-		net_args+=(--volume "/etc/hostname:/etc/hostname:ro")
+	prepare_xauthority
+	x11_args=()
+	if [ -d /tmp/.X11-unix ]; then
+		x11_args+=(--volume "/tmp/.X11-unix:/tmp/.X11-unix:ro")
+	fi
+	x11_args+=(--volume "${APP_CACHE_DIR}/xauthority:/run/devbox-xauthority:ro")
+
+	udev_args=()
+	if [ -d /run/udev ]; then
+		udev_args+=(--volume "/run/udev:/run/udev:ro")
 	fi
 
 	volume_args=()
@@ -524,7 +328,7 @@ create() {
 
 	runuser_args=()
 	if [ -d "/run/user/${USER_UID}" ]; then
-		runuser_args=(--volume "/run/user/${USER_UID}:/run/user/${USER_UID}:rslave")
+		runuser_args=(--volume "/run/user/${USER_UID}:/run/devbox-host-runtime:ro")
 	fi
 
 	podman create \
@@ -536,9 +340,7 @@ create() {
 		--security-opt apparmor=unconfined \
 		--pids-limit=-1 \
 		--user root:root \
-		--ipc host \
 		--network host \
-		--pid host \
 		--ulimit host \
 		--annotation run.oci.keep_original_groups=1 \
 		"${runtime_args[@]}" \
@@ -546,21 +348,18 @@ create() {
 		--env "SHELL=$(basename "${SHELL:-bash}")" \
 		--env "HOME=${HOME_DIR}" \
 		--env "container=podman" \
-		--env "TERMINFO_DIRS=/usr/share/terminfo:/run/host/usr/share/terminfo" \
 		--env "CONTAINER_ID=${NAME}" \
-		--volume /tmp:/tmp:rslave \
-		"${host_args[@]}" \
+		"${locale_args[@]}" \
+		"${tz_args[@]}" \
+		"${theme_args[@]}" \
+		"${terminfo_args[@]}" \
+		"${udev_args[@]}" \
 		--volume /dev:/dev:rslave \
 		--volume /sys:/sys:rslave \
 		--volume /dev/pts \
 		--volume /dev/null:/dev/ptmx \
-		"${selinux_args[@]}" \
-		--volume /var/log/journal \
-		"${shm_args[@]}" \
-		"${rhel_args[@]}" \
-		"${varhome_args[@]}" \
+		"${x11_args[@]}" \
 		"${runuser_args[@]}" \
-		"${net_args[@]}" \
 		"${volume_args[@]}" \
 		--volume "$(realpath "${BASH_SOURCE[0]}"):/usr/bin/entrypoint:ro" \
 		--entrypoint /usr/bin/entrypoint \
@@ -575,6 +374,8 @@ enter() {
 		printf "container '%s' does not exist yet. create it with: %s create\n" "${NAME}" "${0##*/}"
 		exit 1
 	fi
+
+	prepare_xauthority
 
 	if [ "${container_status}" != "running" ]; then
 		log_timestamp="$(date -u +%FT%T).000000000+00:00"
@@ -648,23 +449,19 @@ enter() {
 	if [ "${in_shared}" -eq 1 ]; then
 		workdir="${PWD}"
 	else
-		workdir="/run/host${PWD}"
+		workdir="${HOME_DIR}"
 	fi
 	exec_args+=(--workdir "${workdir}" "--env=PWD=${workdir}" "--env=CONTAINER_ID=${NAME}")
 
-	while IFS= read -r env_line; do
-		case "${env_line}" in
-			*=*) ;;
-			*) continue ;;
-		esac
-		case "${env_line}" in
-			*'"'*|*"'"*|*'`'*|*'$'*) continue ;;
-		esac
-		case "${env_line%%=*}" in
-			CONTAINER_ID|FPATH|HOST|HOSTNAME|HOME|PATH|PROFILEREAD|PWD|SHELL|XDG_SEAT|XDG_VTNR|XDG_*_DIRS|_) continue ;;
-		esac
-		exec_args+=(--env "${env_line}")
-	done < <(printenv)
+	for env_var in TERM COLORTERM LANG LANGUAGE LC_ALL LC_CTYPE LC_MESSAGES DISPLAY WAYLAND_DISPLAY XDG_RUNTIME_DIR; do
+		if env_value="$(printenv "${env_var}" 2>/dev/null)" && [ -n "${env_value}" ]; then
+			exec_args+=(--env "${env_var}=${env_value}")
+		fi
+	done
+
+	if [ -n "${DISPLAY:-}" ]; then
+		exec_args+=(--env "XAUTHORITY=/run/devbox-xauthority")
+	fi
 
 	container_paths="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 	standard_paths="/usr/local/sbin /usr/local/bin /usr/sbin /usr/bin /sbin /bin"
@@ -930,3 +727,4 @@ case "${1:-}" in
 		exit 1
 		;;
 esac
+
