@@ -11,6 +11,12 @@ BIN_DIR="${HOME}/.local/bin"
 INSTALL_PATH="${BIN_DIR}/devbox"
 FISH_CONF="${HOME}/.config/fish/conf.d/devbox.fish"
 APP_CACHE_DIR="${XDG_CACHE_HOME:-${HOME}/.cache}/devbox"
+X11_STATE_DIR="${APP_CACHE_DIR}/x11"
+
+if [ "${USER_UID}" -eq 0 ] && [ "${1:-}" != "init" ]; then
+	printf 'Error: %s relies on rootless Podman and must not be run as root or via sudo.\n' "${0##*/}" >&2
+	exit 1
+fi
 
 usage() {
 	printf 'usage: %s <create|enter|rm|install|uninstall> [command...]\n' "${0##*/}"
@@ -27,23 +33,213 @@ container_exists() {
 	podman container exists "${NAME}" 2>/dev/null
 }
 
-prepare_xauthority() {
-	xauthority_file="${APP_CACHE_DIR}/xauthority"
-	mkdir -p "${APP_CACHE_DIR}"
-	if [ ! -e "${xauthority_file}" ]; then
-		: > "${xauthority_file}"
-		chmod 0600 "${xauthority_file}"
+# Runs inside container_init only: fail-closed unmount of staging bind mounts
+# so host socket directories are never left exposed to the container session.
+unmount_staging() {
+	staging_dir="$1"
+
+	if ! awk -v d="${staging_dir}" '$5 == d { found = 1 } END { exit !found }' /proc/self/mountinfo 2>/dev/null; then
+		return 0
 	fi
 
-	host_xauthority="${XAUTHORITY:-${HOME_DIR}/.Xauthority}"
-	if [ -n "${DISPLAY:-}" ] && command -v xauth >/dev/null 2>&1; then
-		cookie="$(xauth -f "${host_xauthority}" nlist "${DISPLAY}" 2>/dev/null || :)"
-		if [ -n "${cookie}" ]; then
-			xauth -f "${host_xauthority}" extract - "${DISPLAY}" > "${xauthority_file}" 2>/dev/null || :
-		fi
-	elif [ -f "${host_xauthority}" ]; then
-		cp -f "${host_xauthority}" "${xauthority_file}" 2>/dev/null || :
+	if ! umount "${staging_dir}" 2>/dev/null; then
+		printf "Error: failed to unmount %s; refusing to continue with host sockets exposed\n" "${staging_dir}"
+		exit 1
 	fi
+
+	if awk -v d="${staging_dir}" '$5 == d { found = 1 } END { exit !found }' /proc/self/mountinfo 2>/dev/null; then
+		printf "Error: %s is still mounted after umount; refusing to continue with host sockets exposed\n" "${staging_dir}"
+		exit 1
+	fi
+
+	rmdir "${staging_dir}" 2>/dev/null || :
+}
+
+x11_free_display() {
+	for ((n = 10; n <= 99; n++)); do
+		if [ ! -e "/tmp/.X11-unix/X${n}" ] && [ ! -e "/tmp/.X${n}-lock" ]; then
+			printf '%s' "${n}"
+			return 0
+		fi
+	done
+	return 1
+}
+
+# Stops the isolated X11 server and clears its state files without deleting
+# ${X11_STATE_DIR} itself, preserving the inode bind-mounted into the container.
+stop_isolated_x11() {
+	if [ ! -d "${X11_STATE_DIR}" ]; then
+		return 0
+	fi
+
+	x11_backend="$(cat "${X11_STATE_DIR}/backend" 2>/dev/null || :)"
+	x11_display_num="$(cat "${X11_STATE_DIR}/display" 2>/dev/null || :)"
+	x11_state_pid="$(cat "${X11_STATE_DIR}/pid" 2>/dev/null || :)"
+
+	case "${x11_display_num}" in
+		""|*[!0-9]*) x11_display_num="" ;;
+	esac
+
+	case "${x11_backend}" in
+		xpra)
+			if [ -n "${x11_display_num}" ]; then
+				xpra stop ":${x11_display_num}" >/dev/null 2>&1 || :
+			fi
+			case "${x11_state_pid}" in
+				""|*[!0-9]*) ;;
+				*) kill "${x11_state_pid}" 2>/dev/null || : ;;
+			esac
+			;;
+		xwayland-satellite|Xephyr)
+			case "${x11_state_pid}" in
+				""|*[!0-9]*) ;;
+				*) kill "${x11_state_pid}" 2>/dev/null || : ;;
+			esac
+			;;
+	esac
+
+	rm -f \
+		"${X11_STATE_DIR}/backend" \
+		"${X11_STATE_DIR}/display" \
+		"${X11_STATE_DIR}/pid" \
+		"${X11_STATE_DIR}/xauthority" \
+		"${X11_STATE_DIR}/server.log" \
+		"${X11_STATE_DIR}/attach.log"
+}
+
+# Starts or reuses a dedicated X11 server on the host so X11 apps inside the
+# container never touch the host's X11/XWayland server.
+ensure_isolated_x11() {
+	container_running="$1"
+
+	mkdir -p "${X11_STATE_DIR}"
+	: >> "${X11_STATE_DIR}/display"
+
+	if [ -n "${WAYLAND_DISPLAY:-}" ]; then
+		if ! command -v xwayland-satellite >/dev/null 2>&1; then
+			printf 'Warning: Wayland session detected but "xwayland-satellite" is not installed on the host; X11 apps will not run inside the container (native Wayland apps keep working). Install "xwayland-satellite" to enable isolated X11.\n' >&2
+			: > "${X11_STATE_DIR}/display"
+			return 1
+		fi
+		x11_backend="xwayland-satellite"
+	elif [ -n "${DISPLAY:-}" ]; then
+		if command -v Xephyr >/dev/null 2>&1; then
+			x11_backend="Xephyr"
+		elif command -v xpra >/dev/null 2>&1; then
+			x11_backend="xpra"
+		else
+			printf 'Warning: X11 session detected but neither "Xephyr" nor "xpra" is installed on the host; X11 apps will not run inside the container. Install "xserver-xephyr" (recommended) or "xpra" to enable isolated X11.\n' >&2
+			: > "${X11_STATE_DIR}/display"
+			return 1
+		fi
+		if ! command -v xauth >/dev/null 2>&1; then
+			printf 'Warning: "xauth" is required on the host to authenticate the isolated %s display; X11 apps will not run inside the container.\n' "${x11_backend}" >&2
+			: > "${X11_STATE_DIR}/display"
+			return 1
+		fi
+	else
+        # Headless / non-graphical host session: only clear state if the
+		# container is stopped so an active graphical session isn't broken.
+		if [ "${container_running}" -eq 0 ]; then
+			: > "${X11_STATE_DIR}/display"
+		fi
+		return 1
+	fi
+
+	x11_display_num="$(cat "${X11_STATE_DIR}/display" 2>/dev/null || :)"
+	case "${x11_display_num}" in
+		""|*[!0-9]*) x11_display_num="" ;;
+	esac
+	x11_state_backend="$(cat "${X11_STATE_DIR}/backend" 2>/dev/null || :)"
+
+	if [ -n "${x11_display_num}" ] && [ "${x11_state_backend}" = "${x11_backend}" ] && [ -S "/tmp/.X11-unix/X${x11_display_num}" ]; then
+		case "${x11_backend}" in
+			xpra)
+				return 0
+				;;
+			*)
+				x11_state_pid="$(cat "${X11_STATE_DIR}/pid" 2>/dev/null || :)"
+				case "${x11_state_pid}" in
+					""|*[!0-9]*) ;;
+					*)
+						if kill -0 "${x11_state_pid}" 2>/dev/null; then
+							return 0
+						fi
+						;;
+				esac
+				;;
+		esac
+	fi
+
+	stop_isolated_x11
+	mkdir -p "${X11_STATE_DIR}"
+
+	if ! x11_display_num="$(x11_free_display)"; then
+		printf 'Error: could not find a free X display number for the isolated X11 server\n' >&2
+		: > "${X11_STATE_DIR}/display"
+		return 1
+	fi
+
+	x11_auth="${X11_STATE_DIR}/xauthority"
+	: > "${x11_auth}"
+	chmod 0600 "${x11_auth}"
+	x11_socket="/tmp/.X11-unix/X${x11_display_num}"
+	x11_pid=""
+
+	case "${x11_backend}" in
+		xwayland-satellite)
+			setsid xwayland-satellite ":${x11_display_num}" </dev/null >"${X11_STATE_DIR}/server.log" 2>&1 &
+			x11_pid="$!"
+			;;
+		Xephyr)
+			x11_cookie="$(mcookie 2>/dev/null || od -An -N16 -tx1 /dev/urandom | tr -d ' \n')"
+			xauth -f "${x11_auth}" add ":${x11_display_num}" . "${x11_cookie}"
+			setsid Xephyr ":${x11_display_num}" -screen 1280x1024 -resizeable -nolisten tcp -auth "${x11_auth}" </dev/null >"${X11_STATE_DIR}/server.log" 2>&1 &
+			x11_pid="$!"
+			;;
+		xpra)
+			x11_cookie="$(mcookie 2>/dev/null || od -An -N16 -tx1 /dev/urandom | tr -d ' \n')"
+			xauth -f "${x11_auth}" add ":${x11_display_num}" . "${x11_cookie}"
+			if ! XAUTHORITY="${x11_auth}" xpra start ":${x11_display_num}" --daemon=yes --xvfb="Xvfb +extension GLX +render -noreset -nolisten tcp -auth ${x11_auth}" </dev/null >"${X11_STATE_DIR}/server.log" 2>&1; then
+				printf 'Error: xpra failed to start the isolated X11 server; check %s\n' "${X11_STATE_DIR}/server.log" >&2
+				: > "${X11_STATE_DIR}/display"
+				return 1
+			fi
+			;;
+	esac
+
+	wait_attempts=0
+	while [ ! -S "${x11_socket}" ] && [ "${wait_attempts}" -lt 100 ]; do
+		if [ -n "${x11_pid}" ] && ! kill -0 "${x11_pid}" 2>/dev/null; then
+			break
+		fi
+		sleep 0.1
+		wait_attempts=$((wait_attempts + 1))
+	done
+
+	if [ ! -S "${x11_socket}" ]; then
+		printf 'Error: the isolated X11 server (%s) did not start; check %s\n' "${x11_backend}" "${X11_STATE_DIR}/server.log" >&2
+		if [ -n "${x11_pid}" ]; then
+			kill "${x11_pid}" 2>/dev/null || :
+		fi
+		: > "${X11_STATE_DIR}/display"
+		return 1
+	fi
+
+	if [ "${x11_backend}" = "xpra" ]; then
+		setsid xpra attach ":${x11_display_num}" </dev/null >"${X11_STATE_DIR}/attach.log" 2>&1 &
+		x11_pid="$!"
+	fi
+
+	printf '%s\n' "${x11_backend}" > "${X11_STATE_DIR}/backend"
+	printf '%s\n' "${x11_display_num}" > "${X11_STATE_DIR}/display"
+	printf '%s\n' "${x11_pid}" > "${X11_STATE_DIR}/pid"
+
+	if [ "${container_running}" -eq 1 ]; then
+		printf 'Warning: isolated X11 server was started while the container is already running; run "podman restart %s" for the container to attach the new X11 socket.\n' "${NAME}" >&2
+	fi
+
+	return 0
 }
 
 _db_first_setup() {
@@ -66,6 +262,7 @@ _db_first_setup() {
 	if ! apt-get install -y "${shell_pkg}"; then
 		shell_pkg="bash"
 	fi
+	shell_path="$(command -v "${shell_pkg}" || printf '/bin/bash')"
 
 	deps="
 		${shell_pkg}
@@ -125,7 +322,10 @@ _db_first_setup() {
 		libvulkan1
 		mesa-vulkan-drivers
 	"
-	apt-get install -y $(apt-cache show ${deps} 2>/dev/null | grep '^Package:' | sort -u | cut -d' ' -f2-)
+	avail_deps="$( { apt-cache show ${deps} 2>/dev/null || true; } | grep '^Package:' | sort -u | cut -d' ' -f2- )"
+	if [ -n "${avail_deps}" ]; then
+		apt-get install -y ${avail_deps}
+	fi
 
 	if [ -e /etc/locale.gen ] && {
 		! locale -a | grep -qi en_us.utf8 || ! locale -a | grep -qi "$(printf '%s' "${HOST_LOCALE}" | tr -d '-')"
@@ -148,22 +348,32 @@ _db_first_setup() {
 		if ! groupadd --force --gid "${container_user_gid}" "${container_user_name}"; then
 			printf "%s:x:%s:\n" "${container_user_name}" "${container_user_gid}" >> /etc/group
 		fi
-		useradd --uid "${container_user_uid}" --gid "${container_user_gid}" --create-home --home-dir "${container_user_home}" --shell /bin/bash "${container_user_name}"
+		useradd --uid "${container_user_uid}" --gid "${container_user_gid}" --create-home --home-dir "${container_user_home}" --shell "${shell_path}" "${container_user_name}"
 	else
 		if [ "${existing_user}" != "${container_user_name}" ]; then
 			usermod --login "${container_user_name}" "${existing_user}"
 		fi
-		usermod --home "${container_user_home}" --move-home "${container_user_name}" 2>/dev/null || usermod --home "${container_user_home}" --shell /bin/bash "${container_user_name}"
+		usermod --home "${container_user_home}" --move-home "${container_user_name}" 2>/dev/null || usermod --home "${container_user_home}" "${container_user_name}"
 		if [ -n "${existing_group}" ] && [ "${existing_group}" != "${container_user_name}" ]; then
 			groupmod --new-name "${container_user_name}" "${existing_group}"
 		fi
 	fi
+	usermod --shell "${shell_path}" "${container_user_name}"
 
+	# Chown only the home directory itself and newly copied skel entries so
+	# host --shared-dirs mounted inside $HOME are never touched.
 	mkdir -p "${container_user_home}"
-	if [ ! -e "${container_user_home}/.bashrc" ]; then
-		cp -r /etc/skel/. "${container_user_home}/" 2>/dev/null || true
+	chown "${container_user_uid}:${container_user_gid}" "${container_user_home}"
+	if [ ! -e "${container_user_home}/.bashrc" ] && [ -d /etc/skel ]; then
+		for skel_item in /etc/skel/.[!.]* /etc/skel/..?* /etc/skel/*; do
+			[ -e "${skel_item}" ] || continue
+			skel_base="${skel_item##*/}"
+			if [ ! -e "${container_user_home}/${skel_base}" ]; then
+				cp -a "${skel_item}" "${container_user_home}/${skel_base}" 2>/dev/null || true
+				chown -R "${container_user_uid}:${container_user_gid}" "${container_user_home}/${skel_base}" 2>/dev/null || true
+			fi
+		done
 	fi
-	chown -R "${container_user_uid}:${container_user_gid}" "${container_user_home}"
 
 	usermod --append --groups sudo "${container_user_name}"
 	mkdir -p /etc/sudoers.d
@@ -201,7 +411,8 @@ container_init() {
 		esac
 	done
 
-	trap '[ "$?" -ne 0 ] && printf "Error: An error occurred\n"' EXIT
+	setup_done=0
+	trap 'rc=$?; if [ "${setup_done}" -eq 0 ] && [ "${rc}" -ne 0 ]; then printf "Error: container init failed (exit %d)\n" "${rc}"; fi' EXIT
 	exec 2>&1
 
 	if [ ! -e /.containersetupdone ]; then
@@ -214,30 +425,81 @@ container_init() {
 
 	printf "devbox: Setting up devpts mounts...\n"
 	grep -q "^tty:" /etc/group || printf "tty:x:5:\n" >> /etc/group
-	mount -t devpts devpts -o noexec,nosuid,newinstance,ptmxmode=0666,mode=0620,gid=tty /dev/pts/
-	mount --bind /dev/pts/ptmx /dev/ptmx
+	if ! mount -t devpts devpts -o noexec,nosuid,newinstance,ptmxmode=0666,mode=0620,gid=tty /dev/pts/; then
+		printf "Error: failed to mount devpts on /dev/pts\n"
+		exit 1
+	fi
+	if ! mount --bind /dev/pts/ptmx /dev/ptmx; then
+		printf "Error: failed to bind /dev/pts/ptmx to /dev/ptmx\n"
+		exit 1
+	fi
 
 	mkdir -p "/run/user/${container_user_uid}"
 	chown "${container_user_uid}:${container_user_gid}" "/run/user/${container_user_uid}"
 	chmod 0700 "/run/user/${container_user_uid}"
 
+	printf "devbox: Binding host GUI/audio sockets...\n"
 	host_runtime="/run/devbox-host-runtime"
 	if [ -d "${host_runtime}" ]; then
-		for host_socket in "${host_runtime}"/wayland-* "${host_runtime}"/pipewire-* "${host_runtime}"/pulse; do
+		for host_socket in "${host_runtime}"/*; do
 			[ -e "${host_socket}" ] || continue
-			target_socket="/run/user/${container_user_uid}/$(basename "${host_socket}")"
+			host_socket_name="${host_socket##*/}"
+			case "${host_socket_name}" in
+				wayland-*|pipewire-*|pulse)
+					;;
+				*)
+					continue
+					;;
+			esac
+			case "${host_socket_name}" in
+				*.lock|pipewire-*-manager)
+					continue
+					;;
+			esac
+			target_socket="/run/user/${container_user_uid}/${host_socket_name}"
 			if [ -d "${host_socket}" ]; then
 				mkdir -p "${target_socket}"
 			else
-				touch "${target_socket}"
+				: > "${target_socket}"
 			fi
-			mount --bind "${host_socket}" "${target_socket}" 2>/dev/null || :
+			if ! mount --bind "${host_socket}" "${target_socket}" 2>/dev/null; then
+				printf "Warning: could not bind host socket '%s'\n" "${host_socket_name}"
+			fi
 		done
-		umount "${host_runtime}" 2>/dev/null || umount -l "${host_runtime}" 2>/dev/null || :
 	fi
+	unmount_staging "${host_runtime}"
 
+	printf "devbox: Setting up isolated X11 display...\n"
+	rm -f /tmp/.X11-unix/X* 2>/dev/null || :
+	x11_display_num=""
+	if [ -r /run/devbox-x11/display ]; then
+		x11_display_num="$(cat /run/devbox-x11/display 2>/dev/null || :)"
+	fi
+	case "${x11_display_num}" in
+		""|*[!0-9]*) x11_display_num="" ;;
+	esac
+	if [ -n "${x11_display_num}" ]; then
+		x11_socket="/run/devbox-host-x11/X${x11_display_num}"
+		if [ -S "${x11_socket}" ]; then
+			mkdir -p /tmp/.X11-unix
+			chmod 1777 /tmp/.X11-unix
+			: > "/tmp/.X11-unix/X${x11_display_num}"
+			if ! mount --bind "${x11_socket}" "/tmp/.X11-unix/X${x11_display_num}" 2>/dev/null; then
+				printf "Warning: could not bind isolated X11 socket :%s\n" "${x11_display_num}"
+			fi
+		else
+			printf "Warning: isolated X11 socket :%s not found on host\n" "${x11_display_num}"
+		fi
+	fi
+	unmount_staging /run/devbox-host-x11
+
+	setup_done=1
 	printf "container_setup_done\n"
 	set +x
+
+	trap 'exit 0' TERM INT
+	sleep infinity &
+	wait "$!"
 }
 
 create() {
@@ -254,22 +516,49 @@ create() {
 		exit 1
 	fi
 
-	for dir in "${shared_dirs[@]}"; do
-		case "${dir}" in
-			*[[:space:]]*)
-				printf 'shared dirs containing whitespace are not supported: %s\n' "${dir}" >&2
+	normalized_dirs=()
+	if [ "${#shared_dirs[@]}" -gt 0 ]; then
+		for dir in "${shared_dirs[@]}"; do
+			if [ ! -d "${dir}" ]; then
+				printf 'shared dir does not exist: %s\n' "${dir}" >&2
 				exit 1
-				;;
-			*:*)
-				printf 'shared dirs containing ":" are not supported: %s\n' "${dir}" >&2
+			fi
+			if ! normalized_dir="$(realpath -- "${dir}")"; then
+				printf 'failed to resolve shared dir: %s\n' "${dir}" >&2
 				exit 1
-				;;
-		esac
-	done
+			fi
+			case "${normalized_dir}" in
+				*[[:space:]]*)
+					printf 'shared dirs containing whitespace are not supported: %s\n' "${normalized_dir}" >&2
+					exit 1
+					;;
+				*:*)
+					printf 'shared dirs containing ":" are not supported: %s\n' "${normalized_dir}" >&2
+					exit 1
+					;;
+			esac
+			normalized_dirs+=("${normalized_dir}")
+		done
+	fi
+	if [ "${#normalized_dirs[@]}" -gt 0 ]; then
+		shared_dirs=("${normalized_dirs[@]}")
+	else
+		shared_dirs=()
+	fi
 
 	if container_exists; then
 		printf "container '%s' already exists (use enter; or rm before recreating)\n" "${NAME}"
 		return 0
+	fi
+
+	if ! command -v pasta >/dev/null 2>&1; then
+		printf 'Error: "pasta" is required for isolated bidirectional localhost networking. Install the "passt" package and retry.\n' >&2
+		exit 1
+	fi
+
+	pasta_opts="-t,auto,-u,auto,-T,auto,-U,auto"
+	if pasta --help 2>&1 | grep -q -- '--host-lo-to-ns-lo'; then
+		pasta_opts="${pasta_opts},--host-lo-to-ns-lo"
 	fi
 
 	runtime_args=()
@@ -309,38 +598,62 @@ create() {
 		terminfo_args+=(--env "TERMINFO_DIRS=/usr/local/share/terminfo:/usr/share/terminfo")
 	fi
 
-	prepare_xauthority
-	x11_args=()
-	if [ -d /tmp/.X11-unix ]; then
-		x11_args+=(--volume "/tmp/.X11-unix:/tmp/.X11-unix:ro")
-	fi
-	x11_args+=(--volume "${APP_CACHE_DIR}/xauthority:/run/devbox-xauthority:ro")
-
 	udev_args=()
 	if [ -d /run/udev ]; then
 		udev_args+=(--volume "/run/udev:/run/udev:ro")
 	fi
 
-	volume_args=()
-	for dir in "${shared_dirs[@]}"; do
-		volume_args+=(--volume "${dir}:${dir}:rslave")
-	done
+	input_mask_args=()
+	if [ -d /dev/input ]; then
+		input_mask_args=(--tmpfs /dev/input:ro,noexec,nosuid,nodev)
+	fi
 
+	volume_args=()
+	if [ "${#shared_dirs[@]}" -gt 0 ]; then
+		for dir in "${shared_dirs[@]}"; do
+			volume_args+=(--volume "${dir}:${dir}:rslave")
+		done
+	fi
+
+	# Staging view of host runtime dir: entrypoint binds only allowed sockets
+	# and unmounts fail-closed before any interactive session starts.
 	runuser_args=()
 	if [ -d "/run/user/${USER_UID}" ]; then
 		runuser_args=(--volume "/run/user/${USER_UID}:/run/devbox-host-runtime:ro")
 	fi
 
+	# Keep a stable copy of the entrypoint so moving/deleting the original
+	# script never breaks container startup.
+	entrypoint_cache="${APP_CACHE_DIR}/entrypoint"
+	mkdir -p "${APP_CACHE_DIR}"
+	cp -- "$(realpath -- "${BASH_SOURCE[0]}")" "${entrypoint_cache}"
+	chmod 0755 "${entrypoint_cache}"
+
+	# Isolated X11 state (display number + cookie) and staging view of X11 sockets.
+	mkdir -p "${X11_STATE_DIR}"
+	: >> "${X11_STATE_DIR}/display"
+	x11_state_args=(--volume "${X11_STATE_DIR}:/run/devbox-x11:ro")
+
+	if [ ! -d /tmp/.X11-unix ]; then
+		mkdir -p /tmp/.X11-unix
+		chmod 1777 /tmp/.X11-unix
+	fi
+	x11_staging_args=(--volume "/tmp/.X11-unix:/run/devbox-host-x11:ro")
+
+	shared_dirs_label="${shared_dirs[*]:-}"
+
+	# --cap-add=SYS_ADMIN replaces --privileged so seccomp stays enabled;
+	# CAP_SYS_ADMIN is dropped from the bounding set on every "enter" session.
+	# label=disable is kept for SELinux hosts (harmless no-op elsewhere).
 	podman create \
-		--label "devbox.shared-dirs=${shared_dirs[*]}" \
+		--label "devbox.shared-dirs=${shared_dirs_label}" \
 		--hostname "$(uname -n)" \
 		--name "${NAME}" \
-		--privileged \
+		--cap-add=SYS_ADMIN \
 		--security-opt label=disable \
-		--security-opt apparmor=unconfined \
 		--pids-limit=-1 \
 		--user root:root \
-		--network host \
+		--network="pasta:${pasta_opts}" \
 		--ulimit host \
 		--annotation run.oci.keep_original_groups=1 \
 		"${runtime_args[@]}" \
@@ -355,13 +668,15 @@ create() {
 		"${terminfo_args[@]}" \
 		"${udev_args[@]}" \
 		--volume /dev:/dev:rslave \
-		--volume /sys:/sys:rslave \
+		"${input_mask_args[@]}" \
+		--volume /sys:/sys:ro,rslave \
 		--volume /dev/pts \
 		--volume /dev/null:/dev/ptmx \
-		"${x11_args[@]}" \
+		"${x11_staging_args[@]}" \
+		"${x11_state_args[@]}" \
 		"${runuser_args[@]}" \
 		"${volume_args[@]}" \
-		--volume "$(realpath "${BASH_SOURCE[0]}"):/usr/bin/entrypoint:ro" \
+		--volume "${entrypoint_cache}:/usr/bin/entrypoint:ro" \
 		--entrypoint /usr/bin/entrypoint \
 		"${IMAGE}" init --name "${USER_NAME}" --user "${USER_UID}" --group "${USER_GID}" --home "${HOME_DIR}"
 
@@ -375,7 +690,15 @@ enter() {
 		exit 1
 	fi
 
-	prepare_xauthority
+	container_running=0
+	if [ "${container_status}" = "running" ]; then
+		container_running=1
+	fi
+
+	x11_ready=0
+	if ensure_isolated_x11 "${container_running}"; then
+		x11_ready=1
+	fi
 
 	if [ "${container_status}" != "running" ]; then
 		log_timestamp="$(date -u +%FT%T).000000000+00:00"
@@ -408,6 +731,7 @@ enter() {
 						;;
 					"Error:"*)
 						printf "\033[31m %s\n\033[0m" "${line}" >&2
+						kill "${logs_pid}" >/dev/null 2>&1 || :
 						exit 1
 						;;
 					"Warning:"*)
@@ -419,7 +743,7 @@ enter() {
 						;;
 					"container_setup_done"*)
 						printf "\033[32m [ OK ]\n\033[0m" >&2
-						kill "${logs_pid}" >/dev/null 2>&1
+						kill "${logs_pid}" >/dev/null 2>&1 || :
 						break 2
 						;;
 					*)
@@ -429,21 +753,29 @@ enter() {
 		done
 
 		rm -f "${APP_CACHE_DIR}/.${NAME}.fifo"
+		trap - EXIT
 		printf "\nContainer Setup Complete!\n" >&2
 	fi
 
-	exec_args=(--interactive --detach-keys= "--user=${USER_NAME}")
+	# Enter as container root only long enough for setpriv to permanently drop
+	# CAP_SYS_ADMIN from the bounding set (preventing "sudo umount /dev/input")
+	# before switching to the unprivileged user while preserving hardware groups.
+	exec_args=(--interactive --detach-keys= --user=root)
 
 	if [ -t 0 ] && [ -t 1 ]; then
 		exec_args+=(--tty)
 	fi
 
-	shared_dirs="$(podman inspect --type container --format '{{index .Config.Labels "devbox.shared-dirs"}}' "${NAME}" 2>/dev/null || true)"
+	shared_dirs_str="$(podman inspect --type container --format '{{index .Config.Labels "devbox.shared-dirs"}}' "${NAME}" 2>/dev/null || true)"
 	in_shared=0
-	for dir in ${shared_dirs}; do
-		case "${PWD}/" in
-			"${dir}/"*) in_shared=1 ;;
-		esac
+	for dir in ${shared_dirs_str}; do
+		if [ "${dir}" = "/" ]; then
+			in_shared=1
+		else
+			case "${PWD}/" in
+				"${dir}/"*) in_shared=1 ;;
+			esac
+		fi
 	done
 
 	if [ "${in_shared}" -eq 1 ]; then
@@ -451,77 +783,58 @@ enter() {
 	else
 		workdir="${HOME_DIR}"
 	fi
-	exec_args+=(--workdir "${workdir}" "--env=PWD=${workdir}" "--env=CONTAINER_ID=${NAME}")
+	exec_args+=(
+		--workdir "${workdir}"
+		"--env=PWD=${workdir}"
+		"--env=HOME=${HOME_DIR}"
+		"--env=USER=${USER_NAME}"
+		"--env=LOGNAME=${USER_NAME}"
+		"--env=CONTAINER_ID=${NAME}"
+		"--env=XDG_RUNTIME_DIR=/run/user/${USER_UID}"
+		"--env=PATH=${HOME_DIR}/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+		"--env=XDG_DATA_DIRS=/usr/local/share:/usr/share"
+		"--env=XDG_CONFIG_DIRS=/etc/xdg"
+		"--env=XDG_CACHE_HOME=${HOME_DIR}/.cache"
+		"--env=XDG_CONFIG_HOME=${HOME_DIR}/.config"
+		"--env=XDG_DATA_HOME=${HOME_DIR}/.local/share"
+		"--env=XDG_STATE_HOME=${HOME_DIR}/.local/state"
+	)
 
-	for env_var in TERM COLORTERM LANG LANGUAGE LC_ALL LC_CTYPE LC_MESSAGES DISPLAY WAYLAND_DISPLAY XDG_RUNTIME_DIR; do
+	for env_var in TERM COLORTERM LANG LANGUAGE LC_ALL LC_CTYPE LC_MESSAGES WAYLAND_DISPLAY; do
 		if env_value="$(printenv "${env_var}" 2>/dev/null)" && [ -n "${env_value}" ]; then
 			exec_args+=(--env "${env_var}=${env_value}")
 		fi
 	done
 
-	if [ -n "${DISPLAY:-}" ]; then
-		exec_args+=(--env "XAUTHORITY=/run/devbox-xauthority")
+    if [ "${x11_ready}" -eq 1 ]; then
+		x11_display_num="$(cat "${X11_STATE_DIR}/display" 2>/dev/null || :)"
+		case "${x11_display_num}" in
+			""|*[!0-9]*) ;;
+			*)
+				exec_args+=(--env "DISPLAY=:${x11_display_num}")
+				if [ -s "${X11_STATE_DIR}/xauthority" ]; then
+					exec_args+=(--env "XAUTHORITY=/run/devbox-x11/xauthority")
+				fi
+				;;
+		esac
 	fi
 
-	container_paths="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
-	standard_paths="/usr/local/sbin /usr/local/bin /usr/sbin /usr/bin /sbin /bin"
-	for standard_path in ${standard_paths}; do
-		pattern="(:|^)${standard_path}(:|$)"
-		if ! printf '%s' "${PATH}" | grep -Eq "${pattern}"; then
-			container_paths="${container_paths}:${standard_path}"
-		fi
-	done
-	container_paths="${PATH}:${container_paths}"
-
-	reordered_paths=""
-	IFS_OLD="${IFS}"
-	IFS=":"
-	for p in ${container_paths}; do
-		case "${p}" in
-			/usr/local/bin|/usr/local/sbin) ;;
-			/usr/bin) reordered_paths="${reordered_paths:+${reordered_paths}:}/usr/local/bin:${p}" ;;
-			/usr/sbin) reordered_paths="${reordered_paths:+${reordered_paths}:}/usr/local/sbin:${p}" ;;
-			*) reordered_paths="${reordered_paths:+${reordered_paths}:}${p}" ;;
-		esac
-	done
-	IFS="${IFS_OLD}"
-
-	for lp in /usr/local/bin /usr/local/sbin; do
-		pattern="(:|^)${lp}(:|$)"
-		if ! printf '%s' "${reordered_paths}" | grep -Eq "${pattern}"; then
-			reordered_paths="${lp}:${reordered_paths}"
-		fi
-	done
-	exec_args+=(--env "PATH=${reordered_paths}")
-
-	container_paths="${XDG_DATA_DIRS:-}"
-	for standard_path in /usr/local/share /usr/share; do
-		pattern="(:|^)${standard_path}(:|$)"
-		if [ -z "${container_paths}" ]; then
-			container_paths="${standard_path}"
-		elif ! printf '%s' "${container_paths}" | grep -Eq "${pattern}"; then
-			container_paths="${container_paths}:${standard_path}"
-		fi
-	done
-	exec_args+=(--env "XDG_DATA_DIRS=${container_paths}")
-
-	exec_args+=(--env "XDG_CACHE_HOME=${HOME_DIR}/.cache" --env "XDG_CONFIG_HOME=${HOME_DIR}/.config" --env "XDG_DATA_HOME=${HOME_DIR}/.local/share" --env "XDG_STATE_HOME=${HOME_DIR}/.local/state")
-
-	container_paths="${XDG_CONFIG_DIRS:-}"
-	for standard_path in /etc/xdg; do
-		pattern="(:|^)${standard_path}(:|$)"
-		if [ -z "${container_paths}" ]; then
-			container_paths="${standard_path}"
-		elif ! printf '%s' "${container_paths}" | grep -Eq "${pattern}"; then
-			container_paths="${container_paths}:${standard_path}"
-		fi
-	done
-	exec_args+=(--env "XDG_CONFIG_DIRS=${container_paths}")
+	setpriv_args=(
+		setpriv
+		--bounding-set -sys_admin
+		--inh-caps -sys_admin
+		--ambient-caps -sys_admin
+		--reuid="${USER_UID}"
+		--regid="${USER_GID}"
+		--keep-groups
+		--
+	)
 
 	if [ "$#" -eq 0 ]; then
-		podman exec "${exec_args[@]}" "${NAME}" /bin/sh -c "\$(getent passwd '${USER_NAME}' | cut -f 7 -d :) -l"
+		podman exec "${exec_args[@]}" "${NAME}" "${setpriv_args[@]}" \
+			/bin/sh -c 'exec "$(getent passwd "$1" | cut -f 7 -d :)" -l' _ "${USER_NAME}"
 	else
-		podman exec "${exec_args[@]}" "${NAME}" "$@"
+		podman exec "${exec_args[@]}" "${NAME}" "${setpriv_args[@]}" "$@"
 	fi
 }
 
@@ -668,7 +981,7 @@ remove_from_path() {
 
 install_cmd() {
 	mkdir -p "${BIN_DIR}"
-	if [ "$(realpath "${BASH_SOURCE[0]}")" != "${INSTALL_PATH}" ]; then
+	if [ "$(realpath -- "${BASH_SOURCE[0]}")" != "${INSTALL_PATH}" ]; then
 		cp "${BASH_SOURCE[0]}" "${INSTALL_PATH}"
 	fi
 	chmod +x "${INSTALL_PATH}"
@@ -689,6 +1002,10 @@ uninstall_cmd() {
 
 case "${1:-}" in
 	init)
+		if [ "${container:-}" != "podman" ]; then
+			printf 'Error: "init" is an internal entrypoint command and must not be run on the host.\n' >&2
+			exit 1
+		fi
 		shift
 		container_init "$@"
 		;;
@@ -715,7 +1032,10 @@ case "${1:-}" in
 	rm)
 		shift
 		if container_exists; then
+			stop_isolated_x11
 			podman rm -f --volumes "${NAME}" >/dev/null
+			rm -f "${APP_CACHE_DIR}/.${NAME}.fifo" "${APP_CACHE_DIR}/entrypoint"
+			rm -rf "${X11_STATE_DIR}"
 			printf "%s container removed\n" "${NAME}"
 		else
 			printf "container '%s' does not exist\n" "${NAME}" >&2
@@ -727,4 +1047,3 @@ case "${1:-}" in
 		exit 1
 		;;
 esac
-
