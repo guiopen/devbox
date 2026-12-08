@@ -38,16 +38,17 @@ container_exists() {
 unmount_staging() {
 	staging_dir="$1"
 
-	if ! awk -v d="${staging_dir}" '$5 == d { found = 1 } END { exit !found }' /proc/self/mountinfo 2>/dev/null; then
+	if ! awk -v d="${staging_dir}" '$5 == d || index($5, d "/") == 1 { found = 1 } END { exit !found }' /proc/self/mountinfo 2>/dev/null; then
 		return 0
 	fi
 
-	if ! umount "${staging_dir}" 2>/dev/null; then
-		printf "Error: failed to unmount %s; refusing to continue with host sockets exposed\n" "${staging_dir}"
+	umount_err=""
+	if ! umount_err="$(umount -R "${staging_dir}" 2>&1)" && ! umount_err="$(umount -l "${staging_dir}" 2>&1)"; then
+		printf "Error: failed to unmount %s (%s); refusing to continue with host sockets exposed\n" "${staging_dir}" "${umount_err//$'\n'/ }"
 		exit 1
 	fi
 
-	if awk -v d="${staging_dir}" '$5 == d { found = 1 } END { exit !found }' /proc/self/mountinfo 2>/dev/null; then
+	if awk -v d="${staging_dir}" '$5 == d || index($5, d "/") == 1 { found = 1 } END { exit !found }' /proc/self/mountinfo 2>/dev/null; then
 		printf "Error: %s is still mounted after umount; refusing to continue with host sockets exposed\n" "${staging_dir}"
 		exit 1
 	fi
@@ -603,9 +604,9 @@ create() {
 		udev_args+=(--volume "/run/udev:/run/udev:ro")
 	fi
 
-	input_mask_args=()
+    input_mask_args=()
 	if [ -d /dev/input ]; then
-		input_mask_args=(--tmpfs /dev/input:ro,noexec,nosuid,nodev)
+		input_mask_args=(--tmpfs /dev/input:ro,noexec,nosuid,nodev,notmpcopyup)
 	fi
 
 	volume_args=()
